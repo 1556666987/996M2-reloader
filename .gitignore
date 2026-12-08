@@ -7,3 +7,8 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# 压缩包：发布用的临时打包结果，不入库
+*.rar
+*.zip
+*.7z
