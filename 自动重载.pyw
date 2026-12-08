@@ -5,6 +5,7 @@ import threading
 import time
 import json
 import os
+import re
 import sys
 import win32api
 import win32gui
@@ -129,6 +130,8 @@ class App:
         self.m2_pid = None
         self.m2_hwnd = None
         self.check_vars = {}
+        # 界面显示文本 -> 跨版本稳定键（去快捷键/加速键的纯名字），用于读写配置。
+        self.item_keys = {}
 
         cfg = load_config()
         self.cfg_font = cfg.get("font_name", "Segoe UI")
@@ -296,9 +299,10 @@ class App:
 
         hwnds = []
         def enum_cb(hwnd, _):
-            if win32gui.IsWindowVisible(hwnd):
-                title = win32gui.GetWindowText(hwnd)
-                if title and "996引擎" in title and "KUAFU" in title:
+            # 与窗口定位保持一致：按菜单结构 + 进程名识别 M2 主窗体，不依赖标题，
+            # 否则新三端（标题无 KUAFU）的日志框不会自动应用字体。
+            if win32gui.IsWindowVisible(hwnd) and self._menu_has_reload_group(hwnd):
+                if self._process_matches(hwnd, "M2Server.exe"):
                     hwnds.append(hwnd)
             return True
         win32gui.EnumWindows(enum_cb, None)
@@ -332,7 +336,12 @@ class App:
             self.status_var.set("自动字体设置已关闭")
 
     def _save_selected(self):
-        selected = [t for t, v in self.check_vars.items() if v.get()]
+        # 只保存稳定键，换版本后菜单文本变了也能重新勾上。
+        selected = [
+            self.item_keys[t]
+            for t, v in self.check_vars.items()
+            if v.get() and t in self.item_keys
+        ]
         cfg = load_config()
         cfg["selected_items"] = selected
         save_config(cfg)
@@ -378,6 +387,15 @@ class App:
             return False
 
     def _find_target_windows(self, require_visible=True):
+        """定位 M2Server 主窗口与客户端控制台窗口。
+
+        M2Server 不按标题识别：老三端标题含 KUAFU，新三端标题不含，且标题会随
+        版本、端口变化，不能作为特征。改用“进程名 M2Server.exe + 顶层窗口的
+        菜单里存在 控制→重新加载 两级结构”判定，这是 M2 主窗体独有的结构：
+        实测进程内其他顶层窗口（Tfrm*、TOtherForm、TPUtilWindow 等）都没有菜单。
+        客户端控制台按“窗口类名 + 标题包含 game.exe”判定，这样 exe 所在目录
+        变化（client/客户端、版本目录不同）也不会失配。
+        """
         targets = {"m2server": None, "client_console": None}
 
         def enum_cb(hwnd, _):
@@ -388,22 +406,18 @@ class App:
                     return True
                 if require_visible and (not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd)):
                     return True
-                title = win32gui.GetWindowText(hwnd)
-                if not title:
-                    return True
 
                 if (
                     targets["m2server"] is None
-                    and "996引擎" in title
-                    and "KUAFU" in title
+                    and self._menu_has_reload_group(hwnd)
                     and self._process_matches(hwnd, "M2Server.exe")
                 ):
                     targets["m2server"] = hwnd
 
-                # 客户端控制台按“窗口类名 + 标题包含 game.exe”判定，
-                # 这样 exe 所在目录变化（client/客户端、版本目录不同）也不会失配。
+                title = win32gui.GetWindowText(hwnd)
                 if (
                     targets["client_console"] is None
+                    and title
                     and win32gui.GetClassName(hwnd) == CLIENT_CONSOLE_CLASS
                     and CLIENT_CONSOLE_TITLE_KEYWORD in title.lower()
                 ):
@@ -419,6 +433,77 @@ class App:
             # 已经找到的句柄，由调用方决定是否继续或提示缺失。
             pass
         return targets
+
+    @staticmethod
+    def _menu_item_text(menu, index):
+        """按位置读取菜单项文本。pywin32 没有 GetMenuString，直接调 user32。"""
+        buf = ctypes.create_unicode_buffer(256)
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetMenuStringW.argtypes = (
+                wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT,
+            )
+            user32.GetMenuStringW.restype = ctypes.c_int
+            length = user32.GetMenuStringW(
+                menu, index, buf, len(buf), win32con.MF_BYPOSITION
+            )
+        except Exception:
+            return ""
+        return buf.value[:length] if length and length > 0 else ""
+
+    @staticmethod
+    def _menu_display_text(text):
+        """界面显示名：去掉 `\\t` 快捷键提示和 `&` 加速键标记，得到与 Windows 菜单
+        实际渲染一致的名字（菜单里 `物品数据(&I)` 显示为 `物品数据(I)`）。"""
+        return text.split("\t", 1)[0].replace("&", "").strip()
+
+    @staticmethod
+    def _menu_has_reload_group(hwnd):
+        """顶层菜单是否存在“控制 → 重新加载”两级结构，用于确认 M2 主窗体。"""
+        try:
+            menu = win32gui.GetMenu(hwnd)
+            if not menu:
+                return False
+            for index in range(win32gui.GetMenuItemCount(menu)):
+                if "控制" not in App._menu_item_text(menu, index):
+                    continue
+                sub = win32gui.GetSubMenu(menu, index)
+                if not sub:
+                    continue
+                for sub_index in range(win32gui.GetMenuItemCount(sub)):
+                    if "重新加载" in App._menu_item_text(sub, sub_index):
+                        return True
+        except (OSError, pywintypes.error):
+            pass
+        return False
+
+    @staticmethod
+    def _normalize_menu_text(text):
+        """把菜单项文本归一化成跨版本稳定的名字。
+
+        老三端与新三端的菜单文本不同，例如老三端是 `怪物数据(&K)`，新三端是
+        `怪物数据(&J)\tCtrl+J`：加速键字母、快捷键后缀都可能变。去掉制表符之后的
+        快捷键提示、`(&X)` 加速键标记和 `&` 前缀后，纯名字（`怪物数据`）才是两端
+        共有、可以写进配置并在另一版本继续使用的匹配键。
+        """
+        stable = text.split("\t", 1)[0] if isinstance(text, str) else ""
+        stable = re.sub(r"\(&[0-9A-Za-z\u4e00-\u9fff]\)", "", stable)
+        stable = stable.replace("&", "")
+        return stable.strip()
+
+    def _find_reload_menu(self):
+        """连接当前 M2Server 进程，返回“控制 → 重新加载”子菜单对象。
+
+        用主窗口句柄定位，不拼接窗口标题正则，新旧三端都能连上。
+        """
+        app = Application(backend="win32").connect(process=self.m2_pid)
+        dlg = app.window(handle=self.m2_hwnd)
+        for item in dlg.menu().items():
+            if "控制" in item.text():
+                for sub in item.sub_menu().items():
+                    if "重新加载" in sub.text():
+                        return sub.sub_menu()
+        return None
 
     @staticmethod
     def _all_monitors():
@@ -919,6 +1004,7 @@ class App:
         for w in self.items_frame.winfo_children():
             w.destroy()
         self.check_vars.clear()
+        self.item_keys.clear()
 
         self.status_var.set("正在获取菜单...")
         self.root.update()
@@ -927,24 +1013,27 @@ class App:
         cfg = load_config()
         saved_selected = cfg.get("selected_items")
         has_saved = bool(saved_selected)
+        # 旧配置保存的是老三端原始文本（带 & 与快捷键），统一归一化后再比对。
+        saved_keys = {self._normalize_menu_text(t) for t in saved_selected} if has_saved else set()
 
         default_prefixes = [
-            "物品数据", "怪物数据(&K)", "重载爆率", "重载套装",
-            "&Buff", "LuaFunc函数库", "LuaCond条件函数库",
-            "&QFunction", "Q&Manage", "重载机器人", "所有NPC",
+            "物品数据", "怪物数据", "重载爆率", "重载套装",
+            "Buff", "LuaFunc函数库", "LuaCond条件函数库",
+            "QFunction", "QManage", "重载机器人", "所有NPC",
         ]
 
-        for text in items:
+        for stable, display in items:
             if has_saved:
-                checked = text in saved_selected
+                checked = stable in saved_keys
             else:
-                checked = any(text.startswith(p) or p in text for p in default_prefixes)
+                checked = any(stable.startswith(p) or p in stable for p in default_prefixes)
             var = tk.BooleanVar(value=checked)
             var.trace_add("write", self._on_check_changed)
-            cb = ttk.Checkbutton(self.items_frame, text=text, variable=var)
+            cb = ttk.Checkbutton(self.items_frame, text=display, variable=var)
             cb.pack(anchor="w", padx=5, pady=1)
             cb.bind("<MouseWheel>", self._on_mousewheel)
-            self.check_vars[text] = var
+            self.check_vars[display] = var
+            self.item_keys[display] = stable
 
         if not items:
             self.status_var.set("未找到 M2Server 窗口或重新加载子项")
@@ -953,6 +1042,11 @@ class App:
             self.status_var.set(f"就绪，共 {len(items)} 项（已勾选 {cnt} 项），等待 Ctrl+S...")
 
     def _fetch_reload_items(self):
+        """返回 [(稳定键, 界面显示文本)]。
+
+        稳定键由 `_normalize_menu_text` 归一化得到，不含快捷键提示和加速键字母，
+        因此老三端保存的勾选在新三端仍然有效；显示文本保留快捷键提示便于阅读。
+        """
         target_hwnd = self._find_target_windows(require_visible=True).get("m2server")
         if not target_hwnd:
             return []
@@ -969,14 +1063,18 @@ class App:
         self.m2_pid = pid
 
         try:
-            app = Application(backend="win32").connect(process=pid)
-            dlg = app.window(title_re=".*996引擎.*KUAFU.*")
-
-            for item in dlg.menu().items():
-                if "控制" in item.text():
-                    for sub in item.sub_menu().items():
-                        if "重新加载" in sub.text():
-                            return [r.text() for r in sub.sub_menu().items() if r.text().strip()]
+            reload_menu = self._find_reload_menu()
+            if not reload_menu:
+                return []
+            items = []
+            for r in reload_menu.items():
+                raw = r.text()
+                stable = self._normalize_menu_text(raw)
+                display = self._menu_display_text(raw)
+                if not stable or not display:
+                    continue
+                items.append((stable, display))
+            return items
         except:
             pass
 
@@ -1007,17 +1105,13 @@ class App:
             time.sleep(0.05)
 
     def _refresh_connection(self):
-        target_hwnd = self._find_target_windows(require_visible=True).get("m2server")
+        # 执行/改字体时允许 M2 处于最小化状态；窗口判定里已含进程名与菜单结构校验，
+        # 这里只需刷新句柄与 PID，避免 M2 重启后句柄过期。
+        target_hwnd = self._find_target_windows(require_visible=False).get("m2server")
         if not target_hwnd:
             return False
         self.m2_hwnd = target_hwnd
-        _, pid = win32process.GetWindowThreadProcessId(self.m2_hwnd)
-        try:
-            pname = psutil.Process(pid).name()
-            if pname.lower() != "m2server.exe":
-                return False
-        except:
-            return False
+        _, pid = win32process.GetWindowThreadProcessId(target_hwnd)
         self.m2_pid = pid
         return True
 
@@ -1038,31 +1132,40 @@ class App:
         self.root.update()
 
         try:
-            app = Application(backend="win32").connect(process=self.m2_pid)
-            dlg = app.window(title_re=".*996引擎.*KUAFU.*")
+            reload_menu = self._find_reload_menu()
+            if not reload_menu:
+                self.status_var.set("未找到重新加载菜单")
+                return
 
-            for item in dlg.menu().items():
-                if "控制" in item.text():
-                    for sub in item.sub_menu().items():
-                        if "重新加载" in sub.text():
-                            reload_menu = sub.sub_menu()
-                            if not reload_menu:
-                                continue
+            # 按归一化名字匹配：新老三端的加速键字母、快捷键后缀不同，同一项在
+            # 两端算出来的稳定键相同，因此勾选可以跨版本复用。
+            menu_items = []
+            for r in reload_menu.items():
+                raw = r.text()
+                if not raw.strip():
+                    continue
+                menu_items.append((
+                    self._normalize_menu_text(raw),
+                    r,
+                    self._menu_display_text(raw),
+                ))
 
-                            for target_text in checked:
-                                for r in reload_menu.items():
-                                    if target_text in r.text():
-                                        mid = r.item_id()
-                                        win32gui.PostMessage(self.m2_hwnd, win32con.WM_COMMAND, mid, 0)
-                                        self.status_var.set(f"执行: {target_text}")
-                                        self.root.update()
-                                        time.sleep(0.3)
-                                        break
+            for target_text in checked:
+                stable = self.item_keys.get(target_text) or self._normalize_menu_text(target_text)
+                for item_stable, item, display in menu_items:
+                    if item_stable != stable:
+                        continue
+                    mid = item.item_id()
+                    win32gui.PostMessage(self.m2_hwnd, win32con.WM_COMMAND, mid, 0)
+                    self.status_var.set(f"执行: {display}")
+                    self.root.update()
+                    time.sleep(0.3)
+                    break
+                else:
+                    self.status_var.set(f"菜单项未找到: {target_text}")
+                    self.root.update()
 
-                            self.status_var.set("任务完成")
-                            return
-
-            self.status_var.set("未找到重新加载菜单")
+            self.status_var.set("任务完成")
         except Exception as e:
             self.status_var.set(f"执行失败: {e}")
 

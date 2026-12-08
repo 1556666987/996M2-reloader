@@ -19,13 +19,15 @@
 ### 阶段一：窗口定位与进程验证
 
 ```
-EnumWindows → GetWindowText(996引擎 + KUAFU) → 
+EnumWindows → GetMenu + GetMenuString(控制 → 重新加载) →
 GetWindowThreadProcessId → psutil.Process.name() == M2Server.exe
 ```
 
 - 遍历所有顶层可见窗口
-- 过滤标题同时包含 `"996引擎"` 和 `"KUAFU"` 的窗口
+- 用顶层菜单里是否存在 `控制 → 重新加载` 两级结构，判定该窗口是 M2 主窗体
 - 获取 PID 并验证进程名为 `M2Server.exe`
+- 不使用窗口标题：老三端标题含 `KUAFU`，新三端标题为 `996引擎 - 1881 RunMode Dev - Number[0]`，标题会随版本、端口变化
+- 客户端控制台按类名 `ConsoleWindowClass` + 标题包含 `game.exe` 定位，与版本目录无关
 
 ### 阶段二：菜单遍历
 
@@ -67,9 +69,9 @@ GetMenu → GetMenuItemCount → sub_menu() → items() → item.text()
 │       ↓                                              │
 │  Tk after → execute_checked()                        │
 │       ↓                                              │
-│  ┌─ EnumWindows (查找 996引擎+KUAFU 窗口)           │
+│  ┌─ EnumWindows (菜单结构定位 M2 主窗体)             │
 │  ├─ psutil (验证 M2Server.exe)                       │
-│  ├─ pywinauto (遍历菜单 & 子菜单)                    │
+│  ├─ pywinauto (按句柄遍历菜单 & 子菜单)              │
 │  └─ PostMessage WM_COMMAND (执行子项)                │
 └─────────────────────────────────────────────────────┘
 ```
